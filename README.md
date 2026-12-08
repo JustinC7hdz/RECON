@@ -18,7 +18,8 @@ When the game launches, RECON:
 - Switches to the **High performance** power plan.
 - Runs the game at **High CPU priority**.
 - **Pauses** Windows Update, Search indexing, SysMain, Delivery Optimization and telemetry *(optional admin setup)*.
-- Logs **RAM and CPU telemetry** every 20 s to `logs\` (`.log` + `.csv`).
+- Logs **RAM, CPU and ping telemetry** every 20 s to `logs\` (`.log` + `.csv`).
+- **v4 network:** live ping / jitter / packet loss to your router *and* the internet, a tiny **terminal-style overlay** in the corner of the screen, **lag-spike detection** that tells you if the spike came from *your side* (PC / Wi-Fi / cable) or the *internet side*, **bandwidth-hog alerts**, and **Ethernet / Wi-Fi adapter profiles** with a backup and one-command restore.
 
 When the game closes (after a 15-second grace period, because CoD likes to restart itself), RECON unfreezes everything, restores your power plan, restarts the paused services and relaunches the startup apps it killed.
 
@@ -65,7 +66,14 @@ That's it. Leave RECON running (or let the tray start it at login) and launch yo
 | `engage` | Game mode now, without waiting for the game |
 | `disengage` | Stops and puts everything back |
 | `keep <name>` | Never touch `<name>` this run (unfreezes it if it's frozen), e.g. `keep spotify` |
-| `telemetry` | Toggles the RAM/CPU lines shown every 20 s |
+| `telemetry` | Toggles the RAM/CPU/ping lines shown every 20 s |
+| `net` | Network panel: adapter, link speed, Wi-Fi signal/band, tuning status |
+| `net tune [ethernet\|wifi]` | Applies the adapter profile (admin, connection drops ~5 s). Picks the right one automatically if you leave it out |
+| `net restore` | Puts the original adapter settings back |
+| `ping` | Quick test: your router vs the internet, with a verdict |
+| `overlay [on\|off]` | Shows or hides the in-game ping overlay (no word = toggle) |
+| `hogs` | What's using your connection right now |
+| `kill <name>` / `freeze <name>` | Kills an app now / freezes it until you disengage |
 | `log` | Last 25 events |
 | `find` | Lists windowed apps, to find your game's process name |
 | `restore` | Recovers after a crash or a killed window |
@@ -93,8 +101,60 @@ Everything is set at the top of **`Recon.ps1`**:
 | `$GamePowerPlan` | High performance GUID | Put your Ultimate Performance GUID here if you made one (`powercfg /list`) |
 | `$GamePriority` | `High` | `High`, `AboveNormal`, or `''` to leave it alone |
 | `$PauseServices` | 7 services | Run `install` again after editing |
+| `$PingTarget` | `1.1.1.1` | Internet ping target |
+| `$NetOverlay` / `$OverlayCorner` | on / `TopRight` | The in-game overlay |
+| `$SpikeMs` | `40` | Ping this far above your average = lag spike |
+| `$HogMBps` | `1.5` | Download rate that triggers a bandwidth warning mid-match |
+| `$WifiScanPause` | on | Wi-Fi only: pause Windows background scans during games (needs `install`) |
 
 **Using it for another game:** change `$GameNames` (and `$GamePathPattern`), then run `install` again if you used it.
+
+## Network (v4)
+
+### The overlay
+
+```
+RECON::NET  Ethernet 1 Gbps
+PING 23ms   avg 24 jit 1.2
+LOSS 0.0%   router 1ms
+DL 0.21  UL 0.05 MB/s
+```
+
+It's a tiny always-on-top, **click-through** window that never takes focus from the game, and it turns into a red `SPIKE` line when one happens. It's a normal window (no injection into the game), so it only shows over MW4 in **Borderless** or **Windowed** mode, not exclusive Fullscreen. Type `overlay off` to hide it; ping is still logged.
+
+**About "server ping":** MW4 doesn't show other apps which game server you're on, and its game traffic is UDP, which Windows won't link to a server address without admin packet capture. So RECON measures **your connection** (router plus the internet) instead. For the server number itself, turn on MW4's own *Latency* telemetry in the game settings. If your connection is clean and MW4's latency is still high, the problem is the server or matchmaking region, not your PC.
+
+### Your side or the internet side?
+
+Every spike is checked against your router at the same moment:
+
+- **Router slow too** → it's **your side**: Wi-Fi, a bad cable, the PC, the adapter.
+- **Router fine, internet slow** → it's **the internet side**: ISP, routing, or another device on your network using the connection.
+
+### Adapter profiles (`net tune`)
+
+Pick **Ethernet** or **Wi-Fi**. RECON only changes settings your adapter actually has, matches them by their standard registry keyword (so it works in any Windows language), and backs up the originals first. `net restore` puts everything back.
+
+| Ethernet | Wi-Fi |
+|---|---|
+| Energy Efficient Ethernet / Green Ethernet / Gigabit Lite / power saving **off** | Packet Coalescing **off** |
+| Interrupt Moderation **off** | Roaming Aggressiveness **lowest** |
+| Receive Side Scaling kept **on** | Interrupt Moderation **off** (if present) |
+| "Allow the computer to turn off this device" **off** | Same, plus Windows **background scans paused during games** |
+
+### What actually lowers ping (research-backed)
+
+1. **Bufferbloat is the #1 home-network cause of lag.** When anyone on your connection uploads or downloads, the router's queue fills and *everyone's* ping jumps. Test it at waveform.com/tools/bufferbloat. If you get a C or worse, turn on **SQM / Smart QoS** in your router. That fixes lag under load better than any PC setting.
+2. **Use a cable instead of Wi-Fi.** If you have to use Wi-Fi, Windows' background network scans cause ping spikes every ~60 s on many adapters. RECON pauses them during games.
+3. **Stop background downloads during matches.** RECON pauses Windows Update and Delivery Optimization and warns you about anything else downloading.
+4. **Adapter tweaks are the smallest win.** Interrupt moderation and power saving are measured in microseconds. Your ping is in milliseconds. They're worth doing, but they won't turn 60 ms into 30 ms.
+
+### Settings from "best Ethernet settings" videos that RECON does *not* copy
+
+- **Turning off checksum offloads, Large Send Offload and RSS.** Microsoft's own tuning guide says offloads are usually beneficial, and turning them off moves that work onto your CPU, which is already the bottleneck in CPU-limited games.
+- **Forcing speed/duplex.** If it doesn't match your router, you get a slower or broken link. Auto-negotiation is right on almost every modern network.
+- **Maxing receive/transmit buffers.** Bigger buffers mean more queueing, which is the opposite of low latency.
+- **Jumbo frames.** They don't matter for game traffic (tiny UDP packets) and they break things if the rest of your network doesn't support them.
 
 ## Things to know
 
@@ -117,11 +177,14 @@ Everything is set at the top of **`Recon.ps1`**:
 - Copies a small helper script to `C:\Program Files\MW4GameMode\` (an admin-only folder, so nothing else can tamper with it)
 - Creates a scheduled task `\MW4GameMode\PauseServices` that runs that helper elevated when RECON asks. It stops the listed services while the game runs and restarts them after.
 - Sets `HKLM\...\Image File Execution Options\<game>.exe\PerfOptions\CpuPriorityClass` so the game starts at High priority
+- If `$WifiScanPause` is on: the helper also turns Windows' Wi-Fi background scanning off during games and back on after. A second task, `\MW4GameMode\WifiScanRestore`, switches it back on at every login in case the PC shut down mid-game
+- `net tune` (separate, only when you run it) changes adapter settings and saves the originals in `state\net-backup-<adapter>.json`
 
 ## How it works (short version)
 
 - **`Recon.ps1`**: the console. A small embedded C# helper takes a cheap snapshot of all processes (name, parent, path, CPU time) every few seconds. Freezing uses `NtSuspendProcess` / `NtResumeProcess`. Process trees are followed, so anything launched by Steam, Battle.net, Discord or the game is protected.
 - **`ReconTray.ps1`**: the tray icon (Windows Forms). It shows the session state and opens the console.
+- **`ReconOverlay.ps1`**: the network monitor and overlay. It runs as its own small process while you play, pings every second, measures throughput on the active adapter and writes `state\net.json` for the console.
 - **`icons/`**: tray / shortcut icons.
 
 ## Disclaimer

@@ -19,10 +19,16 @@
     - unfreezes everything, restores your power plan, restarts the services
     - relaunches the startup apps it killed (G Hub, OneDrive, ...)
 
-  Console commands: status, scan, engage, disengage, keep <name>, telemetry, log, find,
-                    restore, install, uninstall, clear, exit   (type help)
+  v4 network: live ping / jitter / loss to your router + the internet, a tiny terminal-style overlay,
+  lag-spike detection (your side vs internet side), bandwidth-hog alerts, and Ethernet / Wi-Fi
+  adapter profiles ("net tune") with backup + "net restore".
+
+  Console commands: status, scan, engage, disengage, keep <name>, telemetry, net, ping, overlay,
+                    hogs, kill <name>, freeze <name>, log, find, restore, tray, install,
+                    uninstall, clear, exit   (type help)
 
   Command-line switches still work too:  Recon.bat -DryRun | -FindGame | -Restore | -Install | -Uninstall
+                                         | -NetTune ethernet|wifi | -NetRestore
 
   Don't run it as admin. As a normal user it physically can't touch system processes.
 #>
@@ -32,6 +38,9 @@ param(
     [switch]$Restore,
     [switch]$Install,
     [switch]$Uninstall,
+    [string]$NetTune,
+    [string]$NetAdapter,
+    [switch]$NetRestore,
     [int]$Interval = 20
 )
 
@@ -98,6 +107,25 @@ $PauseServices = @('wuauserv', 'UsoSvc', 'BITS', 'DoSvc', 'WSearch', 'SysMain', 
 # Something killed this many times in one session is being respawned by Windows - stop fighting it.
 $RespawnLimit = 3
 
+# ----- network (v4) -----
+# Internet ping target. MW4 doesn't show which server you're on to other apps, so this measures your
+# connection itself. 1.1.1.1 (Cloudflare) has a server in almost every city.
+$PingTarget = '1.1.1.1'
+
+# Small terminal-style ping overlay while engaged. Shows over the game only in Borderless/Windowed mode.
+$NetOverlay = $true
+$OverlayCorner = 'TopRight'     # TopRight, TopLeft, BottomRight, BottomLeft
+
+# A ping this many ms above your average counts as a lag spike.
+$SpikeMs = 40
+
+# Warn when downloads go above this many MB/s during a match.
+$HogMBps = 1.5
+
+# Wi-Fi only: stop Windows' background network scans during games (they cause ping spikes every
+# ~60 s on many adapters). Needs install. If the PC shuts down mid-game, it's switched back on at login.
+$WifiScanPause = $true
+
 # ============================== internals ==============================
 
 # Being started by one of these doesn't make a process protected (they start your normal apps too).
@@ -122,6 +150,32 @@ $HelperFile = Join-Path $HelperDir 'ServiceHelper.ps1'
 $TaskFolder = '\MW4GameMode'
 $TaskName   = 'PauseServices'
 $IfeoRoot   = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options'
+$NetFile       = Join-Path $StateDir 'net.json'
+$OverlayStop   = Join-Path $StateDir 'overlay.stop'
+$OverlayScript = Join-Path $PSScriptRoot 'ReconOverlay.ps1'
+
+# Network profiles for "net tune". Matched by the standard registry keyword, so they work in any
+# Windows language; keywords your adapter doesn't have are skipped. Originals are backed up and
+# "net restore" puts them back.
+# Left alone on purpose: offloads and RSS stay ON (Microsoft and NIC vendors recommend them - turning
+# them off moves work onto your CPU), speed/duplex stays on auto, buffers and jumbo frames stay default.
+$EthTweaks = @(
+    @{ K = '*EEE';                 V = '0';   Why = 'Energy Efficient Ethernet - link naps between packets' },
+    @{ K = 'AdvancedEEE';          V = '0';   Why = 'vendor EEE' },
+    @{ K = 'EEELinkAdvertisement'; V = '0';   Why = 'vendor EEE' },
+    @{ K = 'EnableGreenEthernet';  V = '0';   Why = 'Green Ethernet power saving' },
+    @{ K = 'GigaLite';             V = '0';   Why = 'Gigabit Lite - drops the link to 500 Mbps to save power' },
+    @{ K = 'PowerSavingMode';      V = '0';   Why = 'adapter power saving' },
+    @{ K = 'ULPMode';              V = '0';   Why = 'ultra low power mode' },
+    @{ K = '*SelectiveSuspend';    V = '0';   Why = 'USB adapter sleep' },
+    @{ K = '*InterruptModeration'; V = '0';   Why = 'hand packets to Windows right away (microseconds)' },
+    @{ K = '*RSS';                 V = '1';   Why = 'keep network work spread over CPU cores' }
+)
+$WifiTweaks = @(
+    @{ K = '*PacketCoalescing';    V = '0';   Why = 'stop the adapter batching incoming packets' },
+    @{ K = 'RoamAggressiveness';   V = 'MIN'; Why = 'stop hunting for another access point mid-game' },
+    @{ K = '*InterruptModeration'; V = '0';   Why = 'hand packets to Windows right away' }
+)
 
 $script:Session = $null
 $script:LogFile = $null
@@ -420,12 +474,29 @@ public static class GMNative
 # task that runs it elevated. RECON starts that task when MW4 starts; it keeps the services stopped
 # until the flag file disappears (game over) or the RECON window that wrote it is gone.
 $HelperScript = @'
-param([string]$FlagFile, [string]$Services)
+# RECON helper v4
+param([string]$FlagFile, [string]$Services, [switch]$PauseWifiScan, [switch]$RestoreWifi)
 $ErrorActionPreference = 'SilentlyContinue'
 try { [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'BelowNormal' } catch {}
 $log = Join-Path (Split-Path -Parent $FlagFile) 'services.log'
 function Write-HelperLog([string]$m) { Add-Content -LiteralPath $log -Value ('[{0}] {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $m) }
+function Get-WifiNames([switch]$UpOnly) {
+    @(Get-NetAdapter -Physical | Where-Object {
+        ($_.NdisPhysicalMedium -eq 9 -or [string]$_.PhysicalMediaType -match '802\.11') -and (-not $UpOnly -or [string]$_.Status -eq 'Up')
+    } | ForEach-Object { $_.Name })
+}
+if ($RestoreWifi) {
+    # runs at logon: make sure background scanning isn't left off after a crash mid-game
+    foreach ($w in (Get-WifiNames)) { netsh wlan set autoconfig enabled=yes interface="$w" | Out-Null }
+    exit
+}
 if (-not (Test-Path -LiteralPath $FlagFile)) { exit }
+$wifi = @()
+if ($PauseWifiScan) {
+    $wifi = Get-WifiNames -UpOnly
+    foreach ($w in $wifi) { netsh wlan set autoconfig enabled=no interface="$w" | Out-Null }
+    if ($wifi.Count -gt 0) { Write-HelperLog ('wifi background scan off: ' + ($wifi -join ', ')) }
+}
 $owner = 0
 [void][int]::TryParse(([string](Get-Content -LiteralPath $FlagFile -TotalCount 1)).Trim(), [ref]$owner)
 $names = @($Services -split ',' | Where-Object { $_ })
@@ -445,6 +516,7 @@ try {
         }
     }
 } finally {
+    foreach ($w in $wifi) { netsh wlan set autoconfig enabled=yes interface="$w" | Out-Null }
     foreach ($n in $wasRunning) { Start-Service -Name $n }
     Write-HelperLog ('restarted: ' + ($wasRunning -join ', '))
 }
@@ -722,12 +794,24 @@ function Write-Sample($Snap, $Game) {
             }) -join ' | '
             $script:LastCpuText = 'total {0}% | MW4 {1}% | other apps {2}%' -f $totalText, $gameText, $bgPct.ToString($inv)
             $script:LastTopText = $top
+            $n = $script:Net
+            $pingText = 'n/a'; $jitText = ''; $lossText = ''; $gwText = ''; $downText = ''
+            if ($n) {
+                if ([int]$n.ms -ge 0) { $pingText = [string]$n.ms }
+                $jitText = ([double]$n.jit).ToString($inv)
+                $lossText = ([double]$n.loss).ToString($inv)
+                $gwText = [string]$n.gwMs
+                $downText = ([double]$n.down).ToString($inv)
+                if ([double]$n.avg -ge 0) { $s.PingSum = $s.PingSum + [double]$n.avg; $s.PingN = $s.PingN + 1 }
+            }
             if ($script:ShowTelemetry) {
-                Write-Log ('telemetry  RAM free {0:N0} MB  CPU {1}%  MW4 {2}%  other apps {3}%  ({4})' -f $avail, $totalText, $gameText, $bgPct.ToString($inv), $top) 'DarkGray'
+                $netPart = ''
+                if ($n) { $netPart = '  ping {0} ms jit {1} loss {2}%' -f $pingText, $jitText, $lossText }
+                Write-Log ('telemetry  RAM free {0:N0} MB  CPU {1}%  MW4 {2}%  other {3}%{4}  ({5})' -f $avail, $totalText, $gameText, $bgPct.ToString($inv), $netPart, $top) 'DarkGray'
             } elseif ($script:LogFile) {
                 Add-Content -LiteralPath $script:LogFile -Value ('[{0}] telemetry RAM {1} MB, CPU {2}%, MW4 {3}%, other {4}%' -f (Get-Date -Format 'HH:mm:ss'), $avail, $totalText, $gameText, $bgPct.ToString($inv)) -ErrorAction SilentlyContinue
             }
-            $line = [string]::Format($inv, '{0},{1},{2},{3},{4},"{5}"', (Get-Date -Format 'HH:mm:ss'), $avail, $totalText, $gameText, $bgPct, $top)
+            $line = [string]::Format($inv, '{0},{1},{2},{3},{4},{5},{6},{7},{8},{9},"{10}"', (Get-Date -Format 'HH:mm:ss'), $avail, $totalText, $gameText, $bgPct, $pingText, $jitText, $lossText, $gwText, $downText, $top)
             Add-Content -LiteralPath $s.CsvFile -Value $line -Encoding UTF8 -ErrorAction SilentlyContinue
             $s.Samples = $s.Samples + 1
             $s.BgSum = $s.BgSum + $bgPct
@@ -967,9 +1051,12 @@ function Start-Session($Game) {
         BgSum          = 0.0
         MinAvail       = [long]::MaxValue
         CsvFile        = Join-Path $LogDir "session_$stamp.csv"
+        Spikes         = 0
+        PingSum        = 0.0
+        PingN          = 0
     }
     $script:LogFile = Join-Path $LogDir "session_$stamp.log"
-    Set-Content -LiteralPath $script:Session.CsvFile -Value 'time,ram_free_mb,cpu_total_pct,mw4_cpu_pct,other_apps_cpu_pct,top_other_apps' -Encoding UTF8
+    Set-Content -LiteralPath $script:Session.CsvFile -Value 'time,ram_free_mb,cpu_total_pct,mw4_cpu_pct,other_apps_cpu_pct,ping_ms,jitter_ms,loss_pct,router_ms,down_mbs,top_other_apps' -Encoding UTF8
 
     if ($Game.Count -gt 0) {
         Write-Log ('TARGET ACQUIRED: {0}' -f (($Game | ForEach-Object { '{0} (pid {1})' -f $_.Name, $_.Pid }) -join ', ')) 'Green'
@@ -979,6 +1066,7 @@ function Start-Session($Game) {
     Write-Log ('RAM free before: {0:N0} MB of {1:N0} MB' -f ([GMNative]::AvailableMB()), ([GMNative]::TotalMB()))
     Set-GamePower
     Start-ServicePause
+    Start-NetMonitor
     [GMNative]::SetRestoreInfo($script:Session.OriginalScheme, $FlagFile)
     Save-State
 }
@@ -997,6 +1085,7 @@ function Stop-Session {
     }
     [GMNative]::SetRestoreInfo($null, $FlagFile)
     Stop-ServicePause
+    Stop-NetMonitor
     Invoke-Relaunch (Get-RelaunchList @($s.KilledPaths))
 
     $mins = [math]::Round(((Get-Date) - $s.Start).TotalMinutes)
@@ -1004,10 +1093,390 @@ function Stop-Session {
     if ($s.Samples -gt 0) {
         $summary += (', your other apps averaged {0:N1}% CPU, lowest free RAM {1:N0} MB' -f ($s.BgSum / $s.Samples), $s.MinAvail)
     }
+    if ($s.PingN -gt 0) {
+        $summary += (', ping averaged {0:N0} ms with {1} lag spikes' -f ($s.PingSum / $s.PingN), $s.Spikes)
+    }
     Write-Log $summary 'Cyan'
     Write-Log "log: $script:LogFile" 'DarkGray'
     Remove-Item -LiteralPath $StateFile -Force -ErrorAction SilentlyContinue
     $script:LogFile = $null
+}
+
+# ------------------------------- network (v4) -------------------------------
+
+$script:NetProc = $null
+$script:Net = $null
+$script:NetNext = [DateTime]::MinValue
+$script:LastSpikeId = 0
+$script:HogStreak = 0
+$script:HogNext = [DateTime]::MinValue
+$script:OverlayOn = $NetOverlay
+
+# The adapter your internet actually goes through (the one with a default gateway).
+function Get-PrimaryNic {
+    $best = $null
+    foreach ($n in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+        if ([string]$n.OperationalStatus -ne 'Up') { continue }
+        $type = [string]$n.NetworkInterfaceType
+        if ($type -eq 'Loopback' -or $type -eq 'Tunnel') { continue }
+        $gw = $null
+        foreach ($g in $n.GetIPProperties().GatewayAddresses) {
+            if ([string]$g.Address.AddressFamily -eq 'InterNetwork' -and $g.Address.ToString() -ne '0.0.0.0') { $gw = $g.Address.ToString(); break }
+        }
+        if (-not $gw) { continue }
+        $kind = 'NET'
+        if ($type -eq 'Wireless80211') { $kind = 'WIFI' }
+        elseif ($type -like '*Ethernet*') { $kind = 'ETH' }
+        $o = [pscustomobject]@{ Nic = $n; Gateway = $gw; Kind = $kind; Name = $n.Name; Speed = $n.Speed }
+        if (-not $best -or ($best.Kind -eq 'NET' -and $kind -ne 'NET')) { $best = $o }
+    }
+    return $best
+}
+
+function Get-LinkText($Nic) {
+    if (-not $Nic) { return 'offline' }
+    $sp = [double]$Nic.Speed
+    $txt = '{0:N0} Mbps' -f ($sp / 1e6)
+    if ($sp -ge 1e9) { $txt = '{0:0.#} Gbps' -f ($sp / 1e9) }
+    $kind = 'Ethernet'
+    if ($Nic.Kind -eq 'WIFI') { $kind = 'Wi-Fi' } elseif ($Nic.Kind -eq 'NET') { $kind = 'network' }
+    return ('{0} {1}' -f $kind, $txt)
+}
+
+function Get-WifiInfo {
+    $info = @{ Signal = '?'; Band = '?'; Radio = '' }
+    try {
+        foreach ($l in (& netsh.exe wlan show interfaces 2>$null)) {
+            if ($l -notmatch '^\s*[^:]+?\s*:\s*(.+?)\s*$') { continue }
+            $v = $Matches[1]
+            if ($info.Signal -eq '?' -and $v -match '^\d+\s*%$') { $info.Signal = $v }
+            elseif ($info.Band -eq '?' -and $v -match '^\d+(\.\d+)?\s*GHz$') { $info.Band = $v }
+            elseif (-not $info.Radio -and $v -match '^802\.11\w+$') { $info.Radio = $v }
+        }
+    } catch {}
+    return $info
+}
+
+function Get-NetBackupFile([string]$Adapter) {
+    return Join-Path $StateDir ('net-backup-{0}.json' -f ($Adapter -replace '[^\w\-]', '_'))
+}
+
+function Test-NetMonitorRunning {
+    return ($null -ne $script:NetProc -and -not $script:NetProc.HasExited)
+}
+
+# Ping monitor + overlay run as their own little process (ReconOverlay.ps1) so they never slow this console.
+function Start-NetMonitor {
+    if (Test-NetMonitorRunning) { return }
+    if (-not (Test-Path -LiteralPath $OverlayScript)) { Write-Log 'network: ReconOverlay.ps1 is missing - no ping monitor' 'DarkYellow'; return }
+    if (-not (Test-Path -LiteralPath $StateDir)) { New-Item -ItemType Directory -Path $StateDir -Force | Out-Null }
+    Remove-Item -LiteralPath $OverlayStop, $NetFile -Force -ErrorAction SilentlyContinue
+    $a = '--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File "{0}" -StateDir "{1}" -Owner {2} -Target "{3}" -SpikeMs {4} -Corner {5}' -f $OverlayScript, $StateDir, $PID, $PingTarget, $SpikeMs, $OverlayCorner
+    if (-not $script:OverlayOn) { $a += ' -Hidden' }
+    try {
+        $script:NetProc = Start-Process -FilePath (Join-Path $env:windir 'System32\conhost.exe') -ArgumentList $a -WorkingDirectory $PSScriptRoot -PassThru
+        $script:LastSpikeId = 0
+        $script:HogStreak = 0
+        $mode = 'overlay on'
+        if (-not $script:OverlayOn) { $mode = 'overlay hidden' }
+        Write-Log ('network: watching ping to {0} and your router ({1})' -f $PingTarget, $mode)
+    } catch {
+        Write-Log "network: couldn't start the monitor: $($_.Exception.Message)" 'DarkYellow'
+    }
+}
+
+function Stop-NetMonitor {
+    $p = $script:NetProc
+    if (Test-Path -LiteralPath $StateDir) { Set-Content -LiteralPath $OverlayStop -Value 'stop' -ErrorAction SilentlyContinue }
+    if ($p -and -not $p.HasExited) { try { [void]$p.WaitForExit(2500) } catch {} }
+    $script:NetProc = $null
+    $script:Net = $null
+}
+
+# Most established connections per app. Windows only gives exact per-app bandwidth to admin tools,
+# so this is a strong hint, not a measurement.
+function Get-NetHogs {
+    $snap = Get-Snapshot
+    $counts = @{}
+    try { $conns = @(Get-NetTCPConnection -State Established -ErrorAction Stop) } catch { return 'unknown' }
+    foreach ($c in $conns) {
+        $ra = [string]$c.RemoteAddress
+        if ($ra -like '127.*' -or $ra -eq '::1') { continue }
+        $p = $snap.ByPid[[int]$c.OwningProcess]
+        $name = 'pid ' + $c.OwningProcess
+        if ($p) { $name = $p.Name }
+        if ($GameNamesSet.Contains($name)) { continue }
+        if ($counts.ContainsKey($name)) { $counts[$name]++ } else { $counts[$name] = 1 }
+    }
+    if ($counts.Count -eq 0) { return 'nothing obvious (another device on your network?)' }
+    return (($counts.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 4 | ForEach-Object { '{0} ({1})' -f $_.Key, $_.Value }) -join ', ')
+}
+
+# Read the monitor's numbers every 2 s: log lag spikes and big downloads.
+function Update-NetStats {
+    $now = [DateTime]::UtcNow
+    if ($now -lt $script:NetNext) { return }
+    $script:NetNext = $now.AddSeconds(2)
+    if (-not (Test-NetMonitorRunning)) { $script:Net = $null; return }
+    if (-not (Test-Path -LiteralPath $NetFile)) { return }
+    $n = $null
+    try { $n = Get-Content -LiteralPath $NetFile -Raw -ErrorAction Stop | ConvertFrom-Json } catch { return }
+    if (-not $n) { return }
+    $script:Net = $n
+
+    foreach ($sp in @($n.spikes)) {
+        if (-not $sp) { continue }
+        if ([int]$sp.id -le $script:LastSpikeId) { continue }
+        $script:LastSpikeId = [int]$sp.id
+        if ($script:Session) { $script:Session.Spikes = $script:Session.Spikes + 1 }
+        $where = 'internet side: ISP / route, or another device using your connection (router answered fine)'
+        if ($sp.kind -eq 'local') { $where = 'YOUR side: PC / Wi-Fi / cable (your router was slow too)' }
+        $what = 'lag spike {0} ms (normal {1})' -f $sp.ms, $sp.base
+        if ($sp.type -eq 'loss') { $what = 'packet loss burst' }
+        $extra = ''
+        if ([double]$n.down -ge $HogMBps) { $extra = ' | downloading {0:N1} MB/s' -f [double]$n.down }
+        if ($script:LastTopText) { $extra += ' | busiest apps: ' + $script:LastTopText }
+        Write-Log ('{0} - {1}{2}' -f $what, $where, $extra) 'Yellow'
+    }
+
+    if ($script:Session -and [double]$n.down -ge $HogMBps) { $script:HogStreak++ } else { $script:HogStreak = 0 }
+    if ($script:HogStreak -ge 2 -and $now -ge $script:HogNext) {
+        $script:HogNext = $now.AddSeconds(60)
+        Write-Log ('bandwidth: {0:N1} MB/s coming in while you play. Most connections: {1}. Type hogs, or kill <name>' -f [double]$n.down, (Get-NetHogs)) 'DarkYellow'
+    }
+}
+
+function Invoke-PingTest {
+    $nic = Get-PrimaryNic
+    if (-not $nic) { Write-Host '  no active connection found.' -ForegroundColor Yellow; return }
+    Write-Host ('  10 pings each to your router ({0}) and the internet ({1})...' -f $nic.Gateway, $PingTarget) -ForegroundColor DarkGray
+    $pinger = New-Object System.Net.NetworkInformation.Ping
+    $result = @{}
+    foreach ($t in @(@('router', $nic.Gateway), @('internet', $PingTarget))) {
+        $ms = New-Object System.Collections.ArrayList
+        for ($i = 0; $i -lt 10; $i++) {
+            try {
+                $r = $pinger.Send($t[1], 1000)
+                if ([string]$r.Status -eq 'Success') { [void]$ms.Add([int]$r.RoundtripTime) } else { [void]$ms.Add(-1) }
+            } catch { [void]$ms.Add(-1) }
+            Start-Sleep -Milliseconds 150
+        }
+        $ok = @($ms | Where-Object { $_ -ge 0 })
+        $loss = 100.0 * ($ms.Count - $ok.Count) / $ms.Count
+        $avg = -1; $min = -1; $max = -1; $jit = 0.0
+        if ($ok.Count -gt 0) {
+            $m = $ok | Measure-Object -Average -Minimum -Maximum
+            $avg = $m.Average; $min = $m.Minimum; $max = $m.Maximum
+        }
+        if ($ok.Count -gt 1) {
+            $sum = 0.0
+            for ($i = 1; $i -lt $ok.Count; $i++) { $sum += [Math]::Abs($ok[$i] - $ok[$i - 1]) }
+            $jit = $sum / ($ok.Count - 1)
+        }
+        $result[$t[0]] = @{ Avg = $avg; Max = $max; Loss = $loss; Jit = $jit }
+        $color = 'Green'
+        if ($loss -gt 0 -or $max -gt 100) { $color = 'Yellow' }
+        if ($ok.Count -eq 0) { $color = 'Red' }
+        Write-Host ('    {0,-9} min {1,4}  avg {2,6:N1}  max {3,4}  jitter {4,5:N1}  loss {5:N0}%' -f $t[0], $min, $avg, $max, $jit, $loss) -ForegroundColor $color
+    }
+    $r1 = $result['router']; $r2 = $result['internet']
+    if ($r1.Loss -gt 0 -or $r1.Max -gt 50 -or $r1.Avg -gt 10) {
+        Write-Host '  verdict: lag starts on YOUR side (Wi-Fi / cable / PC). Fix that before blaming the ISP.' -ForegroundColor Yellow
+    } elseif ($r2.Loss -gt 0 -or $r2.Jit -gt 10) {
+        Write-Host '  verdict: your side is clean - the internet side is unstable (ISP, route, or someone else on your connection).' -ForegroundColor Yellow
+    } else {
+        Write-Host '  verdict: clean. If MW4 still lags, it is the game server or matchmaking region.' -ForegroundColor Green
+    }
+}
+
+function Show-NetInfo {
+    $nic = Get-PrimaryNic
+    if (-not $nic) { Write-Host '  no active connection with a router found.' -ForegroundColor Yellow; return }
+    $mode = 'ethernet'
+    $badge = 'ETHERNET'
+    if ($nic.Kind -eq 'WIFI') { $mode = 'wifi'; $badge = 'WI-FI' } elseif ($nic.Kind -eq 'NET') { $badge = 'OTHER' }
+    $rows = New-Object System.Collections.ArrayList
+    [void]$rows.Add(@('adapter', ('{0} - {1}' -f $nic.Name, $nic.Nic.Description), 'White'))
+    [void]$rows.Add(@('link', (Get-LinkText $nic), 'Cyan'))
+    [void]$rows.Add(@('router', $nic.Gateway, 'White'))
+    if ($nic.Kind -eq 'WIFI') {
+        $wi = Get-WifiInfo
+        [void]$rows.Add(@('wi-fi', ('signal {0}   band {1}   {2}' -f $wi.Signal, $wi.Band, $wi.Radio), 'Cyan'))
+    }
+    if ($script:Net) {
+        [void]$rows.Add(@('live', ('ping {0} ms  avg {1}  jitter {2}  loss {3}%' -f $script:Net.ms, $script:Net.avg, $script:Net.jit, $script:Net.loss), 'Green'))
+    }
+    $tweaks = $EthTweaks
+    if ($mode -eq 'wifi') { $tweaks = $WifiTweaks }
+    $tuneText = 'could not read the adapter settings'
+    try {
+        $props = @(Get-NetAdapterAdvancedProperty -Name $nic.Name -AllProperties -ErrorAction Stop)
+        $done = 0; $todo = 0
+        foreach ($t in $tweaks) {
+            $p = $props | Where-Object { $_.RegistryKeyword -eq $t.K } | Select-Object -First 1
+            if (-not $p) { continue }
+            $target = [string]$t.V
+            if ($target -eq 'MIN') {
+                $vals = @($p.ValidRegistryValues | Where-Object { $null -ne $_ } | ForEach-Object { [int]$_ })
+                if ($vals.Count -eq 0) { continue }
+                $target = [string](($vals | Measure-Object -Minimum).Minimum)
+            }
+            if ((@($p.RegistryValue) -join ',') -eq $target) { $done++ } else { $todo++ }
+        }
+        $tuneText = '{0} of {1} {2} tweaks applied' -f $done, ($done + $todo), $mode
+        if (Test-Path -LiteralPath (Get-NetBackupFile $nic.Name)) { $tuneText += ' (originals backed up)' }
+    } catch {}
+    [void]$rows.Add(@('tuning', $tuneText, 'White'))
+    Write-Box 'NETWORK' $badge 'Cyan' $rows
+    Write-Host ('    net tune        apply the {0} profile (admin, connection drops ~5 s)' -f $mode) -ForegroundColor Gray
+    Write-Host '    net restore     put the original adapter settings back' -ForegroundColor Gray
+    Write-Host '    ping            quick test: your router vs the internet' -ForegroundColor Gray
+    if ($mode -eq 'wifi') {
+        Write-Host '  tip: a cable beats every Wi-Fi tweak. After install, Windows background scans are paused during games.' -ForegroundColor Yellow
+    }
+    Write-Host '  bufferbloat check: run waveform.com/tools/bufferbloat - grade C or worse means turn on SQM / Smart QoS in your router.' -ForegroundColor DarkGray
+    Write-Host ''
+}
+
+# Runs elevated (the console asks for admin). Only touches settings this adapter actually has.
+function Invoke-NetTune([string]$Mode, [string]$Adapter) {
+    if (-not $Adapter) { $nic = Get-PrimaryNic; if ($nic) { $Adapter = $nic.Name } }
+    if (-not $Adapter) { Write-Host 'No active network adapter found.' -ForegroundColor Red; return }
+    $tweaks = $EthTweaks
+    if ($Mode -ieq 'wifi') { $tweaks = $WifiTweaks }
+    Write-Host ('Tuning "{0}" with the {1} profile...' -f $Adapter, $Mode.ToLowerInvariant()) -ForegroundColor Cyan
+    $props = $null
+    try { $props = @(Get-NetAdapterAdvancedProperty -Name $Adapter -AllProperties -ErrorAction Stop) }
+    catch { Write-Host "  can't read the adapter: $($_.Exception.Message)" -ForegroundColor Red; return }
+    if (-not (Test-Path -LiteralPath $StateDir)) { New-Item -ItemType Directory -Path $StateDir -Force | Out-Null }
+
+    # keep the FIRST backup, so restore always goes back to how the adapter originally was
+    $file = Get-NetBackupFile $Adapter
+    $saved = New-Object System.Collections.ArrayList
+    $savedPm = $null
+    if (Test-Path -LiteralPath $file) {
+        try {
+            $old = Get-Content -LiteralPath $file -Raw | ConvertFrom-Json
+            foreach ($x in @($old.Props)) { if ($x) { [void]$saved.Add([ordered]@{ K = [string]$x.K; Old = [string]$x.Old }) } }
+            $savedPm = $old.PowerMgmt
+        } catch {}
+    }
+
+    $changed = 0
+    foreach ($t in $tweaks) {
+        $p = $props | Where-Object { $_.RegistryKeyword -eq $t.K } | Select-Object -First 1
+        if (-not $p) { continue }
+        $valid = @($p.ValidRegistryValues | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ })
+        $target = [string]$t.V
+        if ($target -eq 'MIN') {
+            if ($valid.Count -eq 0) { continue }
+            $target = [string](($valid | ForEach-Object { [int]$_ } | Measure-Object -Minimum).Minimum)
+        }
+        if ($valid.Count -gt 0 -and $valid -notcontains $target) {
+            Write-Host ('  skip  {0}: no matching option on this adapter' -f $p.DisplayName) -ForegroundColor DarkGray
+            continue
+        }
+        $current = @($p.RegistryValue) -join ','
+        if ($current -eq $target) {
+            Write-Host ('  ok    {0} (already {1})' -f $p.DisplayName, $p.DisplayValue) -ForegroundColor DarkGray
+            continue
+        }
+        $have = $false
+        foreach ($x in $saved) { if ($x.K -eq $t.K) { $have = $true } }
+        if (-not $have) { [void]$saved.Add([ordered]@{ K = $t.K; Old = $current }) }
+        try {
+            Set-NetAdapterAdvancedProperty -Name $Adapter -RegistryKeyword $t.K -RegistryValue $target -NoRestart -ErrorAction Stop
+            Write-Host ('  set   {0}: {1} -> {2}   ({3})' -f $p.DisplayName, $p.DisplayValue, $target, $t.Why) -ForegroundColor Green
+            $changed++
+        } catch {
+            Write-Host ('  fail  {0}: {1}' -f $p.DisplayName, $_.Exception.Message) -ForegroundColor Yellow
+        }
+    }
+
+    # "Allow the computer to turn off this device to save power"
+    try {
+        $pm = Get-NetAdapterPowerManagement -Name $Adapter -ErrorAction Stop
+        if ([string]$pm.AllowComputerToTurnOffDevice -eq 'Enabled') {
+            if (-not $savedPm) { $savedPm = 'Enabled' }
+            Set-NetAdapterPowerManagement -Name $Adapter -AllowComputerToTurnOffDevice Disabled -NoRestart -ErrorAction Stop
+            Write-Host '  set   power management: Windows can no longer switch the adapter off to save power' -ForegroundColor Green
+            $changed++
+        }
+    } catch {}
+
+    $backup = [ordered]@{ Adapter = $Adapter; Mode = $Mode; Saved = (Get-Date).ToString('s'); Props = @($saved); PowerMgmt = $savedPm }
+    ConvertTo-Json -InputObject $backup -Depth 4 | Set-Content -LiteralPath $file -Encoding UTF8
+
+    if ($changed -gt 0) {
+        Write-Host 'Restarting the adapter - your connection drops for a few seconds...' -ForegroundColor Cyan
+        try { Restart-NetAdapter -Name $Adapter -Confirm:$false -ErrorAction Stop } catch { Write-Host '  adapter restart failed - reboot to apply.' -ForegroundColor Yellow }
+        Write-Host ('Done: {0} change(s). Undo any time with: net restore' -f $changed) -ForegroundColor Green
+    } else {
+        Write-Host 'Nothing to change - this adapter is already tuned.' -ForegroundColor Green
+    }
+}
+
+function Invoke-NetRestore {
+    $files = @(Get-ChildItem -LiteralPath $StateDir -Filter 'net-backup-*.json' -ErrorAction SilentlyContinue)
+    if ($files.Count -eq 0) { Write-Host 'No saved adapter settings to restore.' -ForegroundColor DarkGray; return }
+    foreach ($f in $files) {
+        $b = $null
+        try { $b = Get-Content -LiteralPath $f.FullName -Raw | ConvertFrom-Json } catch { continue }
+        $a = [string]$b.Adapter
+        Write-Host ('Restoring "{0}"...' -f $a) -ForegroundColor Cyan
+        foreach ($x in @($b.Props)) {
+            if (-not $x) { continue }
+            try {
+                if ([string]$x.Old) {
+                    Set-NetAdapterAdvancedProperty -Name $a -RegistryKeyword ([string]$x.K) -RegistryValue (([string]$x.Old) -split ',') -NoRestart -ErrorAction Stop
+                } else {
+                    Reset-NetAdapterAdvancedProperty -Name $a -RegistryKeyword ([string]$x.K) -NoRestart -ErrorAction Stop
+                }
+                Write-Host ('  restored {0}' -f $x.K) -ForegroundColor Green
+            } catch {
+                Write-Host ('  could not restore {0}: {1}' -f $x.K, $_.Exception.Message) -ForegroundColor Yellow
+            }
+        }
+        if ([string]$b.PowerMgmt -eq 'Enabled') {
+            try { Set-NetAdapterPowerManagement -Name $a -AllowComputerToTurnOffDevice Enabled -NoRestart -ErrorAction Stop } catch {}
+        }
+        try { Restart-NetAdapter -Name $a -Confirm:$false -ErrorAction Stop } catch {}
+        Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
+    }
+    Write-Host 'Original adapter settings are back.' -ForegroundColor Green
+}
+
+# kill <name> / freeze <name> typed in the console
+function Invoke-ManualAction([string]$Action, [string]$Name) {
+    $Name = $Name -replace '\.exe$', ''
+    if (-not $Name) { Write-Host ('  usage: {0} <process name>' -f $Action.ToLowerInvariant()) -ForegroundColor Yellow; return }
+    if ($KeepSystemSet.Contains($Name) -or $GameNamesSet.Contains($Name)) {
+        Write-Host "  '$Name' is protected (Windows / the game) - not touching it." -ForegroundColor Yellow
+        return
+    }
+    if ($Action -eq 'Freeze' -and -not $script:Session) {
+        Write-Host '  freeze only works while engaged (so it gets unfrozen after). Use kill instead.' -ForegroundColor Yellow
+        return
+    }
+    $snap = Get-Snapshot
+    $anc = Get-MyAncestors $snap
+    $hits = @($snap.Procs | Where-Object { $_.Name -ieq $Name -and $_.SessionId -eq $MySession -and $_.CanTouch -and $_.Pid -ne $PID -and -not $anc.Contains($_.Pid) })
+    if ($hits.Count -eq 0) { Write-Host "  no '$Name' running that you can touch." -ForegroundColor DarkGray; return }
+    $n = 0
+    foreach ($h in $hits) {
+        if ($Action -eq 'Kill') {
+            if ([GMNative]::Kill($h.Pid)) {
+                $n++
+                if ($script:Session -and $h.Path) { [void]$script:Session.KilledPaths.Add($h.Path) }
+            }
+        } elseif ([GMNative]::Freeze($h.Pid)) {
+            $n++
+            $script:Session.Frozen[$h.Pid] = $h.Name
+        }
+    }
+    if ($Action -eq 'Kill') { Write-Log ('killed {0} x{1} (your call)' -f $Name, $n) 'Red' }
+    else { Write-Log ('froze {0} x{1} (your call) - unfrozen when you disengage' -f $Name, $n) 'Magenta' }
+    if ($script:Session) { Save-State }
 }
 
 # Background heartbeat, called from the console loop. Never blocks for long, so typing stays live.
@@ -1022,6 +1491,7 @@ $script:LastTopText = ''
 
 function Invoke-Tick {
     $now = [DateTime]::UtcNow
+    Update-NetStats
     if ($now -lt $script:NextCheck) { return }
 
     if (-not $script:Session) {
@@ -1164,6 +1634,15 @@ function Show-Status {
         if (Test-Path -LiteralPath $HelperFile) { $svc = 'helper ready (' + $PauseServices.Count + ' services)' } else { $svc = 'helper not installed - type install' }
     }
 
+    $netColor = 'White'
+    if ($script:Net) {
+        $netText = 'ping {0} ms  jit {1}  loss {2}%  DL {3:N1} MB/s' -f $script:Net.ms, $script:Net.jit, $script:Net.loss, [double]$script:Net.down
+        $netColor = 'Green'
+        if ([int]$script:Net.ms -lt 0 -or [int]$script:Net.ms -ge 100 -or [double]$script:Net.loss -ge 3) { $netColor = 'Red' }
+        elseif ([int]$script:Net.ms -ge 60 -or [double]$script:Net.loss -gt 0) { $netColor = 'Yellow' }
+    } else {
+        $netText = (Get-LinkText (Get-PrimaryNic)) + ' - live ping on engage'
+    }
     $ifeo = @($GameNames | Where-Object { Test-Path -LiteralPath (Join-Path (Get-IfeoKey $_) 'PerfOptions') })
     if ($ifeo.Count -gt 0) { $prio = 'High at launch (Windows-enforced)' }
     elseif ($GamePriority) { $prio = "$GamePriority at runtime (anticheat may block)" }
@@ -1174,6 +1653,7 @@ function Show-Status {
         @('memory',   $mem, 'Cyan'),
         @('cpu',      $cpu, 'Cyan'),
         @('actions',  $actions, 'White'),
+        @('network',  $netText, $netColor),
         @('power',    (Get-PlanName ([GMNative]::GetActiveScheme())), 'White'),
         @('services', $svc, 'White'),
         @('priority', $prio, 'White')
@@ -1188,7 +1668,14 @@ function Show-Help {
         @('engage',          'game mode now, without waiting for MW4'),
         @('disengage',       'stop and put everything back'),
         @('keep <name>',     'never touch <name> this run (unfreezes it if frozen)'),
-        @('telemetry',       'toggle the RAM/CPU lines every 20 s'),
+        @('telemetry',       'toggle the RAM/CPU/ping lines every 20 s'),
+        @('net',             'network panel: adapter, link, Wi-Fi signal, tuning'),
+        @('net tune',        'apply the Ethernet or Wi-Fi profile (admin)'),
+        @('net restore',     'put the original adapter settings back (admin)'),
+        @('ping',            'quick test: your router vs the internet'),
+        @('overlay [on|off]','in-game ping overlay (no word = toggle)'),
+        @('hogs',            'what is using your connection right now'),
+        @('kill <name>',     'kill an app now (freeze <name> while engaged)'),
         @('log',             'last 25 events'),
         @('find',            'show windowed apps - to find MW4''s process name'),
         @('restore',         'recover after a crash / killed window'),
@@ -1200,7 +1687,7 @@ function Show-Help {
     )
     Write-Host ''
     foreach ($c in $cmds) {
-        Write-Host ('    {0,-16}' -f $c[0]) -NoNewline -ForegroundColor Cyan
+        Write-Host ('    {0,-18}' -f $c[0]) -NoNewline -ForegroundColor Cyan
         Write-Host $c[1] -ForegroundColor Gray
     }
     Write-Host ''
@@ -1290,6 +1777,46 @@ function Invoke-ReconCommand([string]$Line) {
             if (-not (Test-Path -LiteralPath $tray)) { Write-Host '  ReconTray.ps1 is missing from this folder.' -ForegroundColor Yellow }
             else { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $tray -Setup }
         }
+        'net' {
+            $words = @($arg -split '\s+' | Where-Object { $_ })
+            $sub = ''
+            if ($words.Count -gt 0) { $sub = $words[0].ToLowerInvariant() }
+            if (-not $sub) { Show-NetInfo }
+            elseif ($sub -eq 'tune') {
+                $nic = Get-PrimaryNic
+                if (-not $nic) { Write-Host '  no active connection found.' -ForegroundColor Yellow }
+                else {
+                    $prof = 'ethernet'
+                    if ($nic.Kind -eq 'WIFI') { $prof = 'wifi' }
+                    if ($words.Count -gt 1) { $prof = $words[1].ToLowerInvariant() }
+                    if ($prof -ne 'ethernet' -and $prof -ne 'wifi') { Write-Host '  usage: net tune [ethernet|wifi]' -ForegroundColor Yellow }
+                    else {
+                        Write-Host ('  applying the {0} profile to "{1}" in an admin window...' -f $prof, $nic.Name) -ForegroundColor DarkGray
+                        Start-Elevated ('-NetTune {0} -NetAdapter "{1}"' -f $prof, $nic.Name)
+                    }
+                }
+            }
+            elseif ($sub -eq 'restore') { Start-Elevated '-NetRestore' }
+            else { Write-Host '  usage: net | net tune [ethernet|wifi] | net restore' -ForegroundColor Yellow }
+        }
+        'ping'    { Invoke-PingTest }
+        'overlay' {
+            $want = -not $script:OverlayOn
+            if ($arg -ieq 'on') { $want = $true } elseif ($arg -ieq 'off') { $want = $false }
+            $script:OverlayOn = $want
+            if (Test-NetMonitorRunning) { Stop-NetMonitor }
+            # during a game the monitor keeps running (hidden if the overlay is off); in standby "on" shows it now
+            if ($script:Session -or $want) { Start-NetMonitor }
+            if ($want) { Write-Host '  overlay ON (top-right; shows over the game in Borderless/Windowed mode)' -ForegroundColor Green }
+            else { Write-Host '  overlay OFF (ping is still logged during games)' -ForegroundColor DarkGray }
+        }
+        'hogs' {
+            if ($script:Net) { Write-Host ('  traffic now: {0:N2} MB/s down, {1:N2} MB/s up' -f [double]$script:Net.down, [double]$script:Net.up) -ForegroundColor Cyan }
+            Write-Host ('  most connections: ' + (Get-NetHogs)) -ForegroundColor Gray
+            Write-Host '  (connection count, not exact bandwidth - Windows only gives per-app bandwidth to admin tools)' -ForegroundColor DarkGray
+        }
+        'kill'      { Invoke-ManualAction 'Kill' $arg }
+        'freeze'    { Invoke-ManualAction 'Freeze' $arg }
         'install'   { Start-Elevated '-Install' }
         'uninstall' { Start-Elevated '-Uninstall' }
         'clear'     { Clear-Host; Show-Status }
@@ -1318,7 +1845,7 @@ function Show-Boot {
         Start-Sleep -Milliseconds 40
     }
     Write-Host ''
-    Write-Typed '   resource elimination & core optimization node  //  MW4  //  v3'
+    Write-Typed '   resource elimination & core optimization node  //  MW4  //  v4'
     Write-Host ''
 
     Write-BootLine 'native core' 'OK' 'process control + telemetry loaded'
@@ -1337,7 +1864,21 @@ function Show-Boot {
     elseif ($planList -match [regex]::Escape($GamePowerPlan)) { Write-BootLine 'power profile' 'OK' ((Get-PlanName $current) + ' -> High performance on engage') }
     else { Write-BootLine 'power profile' 'WARN' 'High performance plan missing (see $GamePowerPlan)' }
 
-    if (Test-Path -LiteralPath $HelperFile) { Write-BootLine 'service control' 'OK' ('{0} services on standby' -f $PauseServices.Count) }
+    $nic = Get-PrimaryNic
+    if ($nic) { Write-BootLine 'network link' 'OK' ('{0} via {1}' -f (Get-LinkText $nic), $nic.Name) }
+    else { Write-BootLine 'network link' 'WARN' 'no connection found' }
+    if (Test-Path -LiteralPath $OverlayScript) {
+        $ov = 'on'
+        if (-not $script:OverlayOn) { $ov = 'off' }
+        Write-BootLine 'net monitor' 'OK' ('ping {0} + router on engage, overlay {1}' -f $PingTarget, $ov)
+    } else { Write-BootLine 'net monitor' 'WARN' 'ReconOverlay.ps1 missing' }
+
+    if (Test-Path -LiteralPath $HelperFile) {
+        $helperText = ''
+        try { $helperText = Get-Content -LiteralPath $HelperFile -Raw } catch {}
+        if ($helperText -match 'RECON helper v4') { Write-BootLine 'service control' 'OK' ('{0} services on standby' -f $PauseServices.Count) }
+        else { Write-BootLine 'service control' 'WARN' 'from an older version - type install again' }
+    }
     else { Write-BootLine 'service control' '--' 'not installed - type install' }
 
     $ifeo = @($GameNames | Where-Object { Test-Path -LiteralPath (Join-Path (Get-IfeoKey $_) 'PerfOptions') })
@@ -1433,6 +1974,7 @@ function Start-Console {
     } finally {
         [Console]::TreatControlCAsInput = $oldCtrlC
         Stop-Session
+        if (Test-NetMonitorRunning) { Stop-NetMonitor }
         Write-Host ''
         Write-Host '  R.E.C.O.N. offline.' -ForegroundColor DarkCyan
         try { $mutex.ReleaseMutex() } catch {}
@@ -1509,11 +2051,21 @@ function Install-Helper {
 
     $me = [Security.Principal.WindowsIdentity]::GetCurrent()
     $taskArgs = '--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{0}" -FlagFile "{1}" -Services "{2}"' -f $HelperFile, $FlagFile, ($PauseServices -join ',')
+    if ($WifiScanPause) { $taskArgs += ' -PauseWifiScan' }
     $action = New-ScheduledTaskAction -Execute (Join-Path $env:windir 'System32\conhost.exe') -Argument $taskArgs
     $principal = New-ScheduledTaskPrincipal -UserId $me.Name -LogonType Interactive -RunLevel Highest
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
     Register-ScheduledTask -TaskPath ($TaskFolder + '\') -TaskName $TaskName -Action $action -Principal $principal -Settings $settings -Force | Out-Null
     Write-Host ('  service pausing ready: {0}' -f ($PauseServices -join ', ')) -ForegroundColor Green
+
+    if ($WifiScanPause) {
+        # safety net: if the PC dies mid-game, Wi-Fi background scanning is switched back on at login
+        $restoreArgs = '--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{0}" -FlagFile "{1}" -RestoreWifi' -f $HelperFile, $FlagFile
+        $restoreAction = New-ScheduledTaskAction -Execute (Join-Path $env:windir 'System32\conhost.exe') -Argument $restoreArgs
+        $trigger = New-ScheduledTaskTrigger -AtLogOn -User $me.Name
+        Register-ScheduledTask -TaskPath ($TaskFolder + '\') -TaskName 'WifiScanRestore' -Action $restoreAction -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+        Write-Host '  Wi-Fi background-scan pause ready (only does anything on Wi-Fi)' -ForegroundColor Green
+    }
 
     # let your normal (non-admin) account start that task without a UAC prompt
     try {
@@ -1546,7 +2098,7 @@ function Install-Helper {
 }
 
 function Uninstall-Helper {
-    Unregister-ScheduledTask -TaskPath ($TaskFolder + '\') -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+    Get-ScheduledTask -TaskPath ($TaskFolder + '\') -ErrorAction SilentlyContinue | Unregister-ScheduledTask -Confirm:$false -ErrorAction SilentlyContinue
     try {
         $sched = New-Object -ComObject 'Schedule.Service'
         $sched.Connect()
@@ -1554,6 +2106,9 @@ function Uninstall-Helper {
     } catch {}
     Remove-Item -LiteralPath $HelperDir -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $FlagDir -Recurse -Force -ErrorAction SilentlyContinue
+    foreach ($w in @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.NdisPhysicalMedium -eq 9 -or [string]$_.PhysicalMediaType -match '802\.11' })) {
+        netsh wlan set autoconfig enabled=yes interface="$($w.Name)" | Out-Null
+    }
     foreach ($g in $GameNames) {
         $exeKey = Get-IfeoKey $g
         $perf = Join-Path $exeKey 'PerfOptions'
@@ -1581,6 +2136,18 @@ if ($Install -or $Uninstall) {
         return
     }
     if ($Install) { Install-Helper } else { Uninstall-Helper }
+    Read-Host 'Press Enter to close' | Out-Null
+    return
+}
+
+if ($NetTune -or $NetRestore) {
+    if (-not (Test-Admin)) {
+        $a = '-NetRestore'
+        if ($NetTune) { $a = '-NetTune {0} -NetAdapter "{1}"' -f $NetTune, $NetAdapter }
+        Start-Elevated $a
+        return
+    }
+    if ($NetTune) { Invoke-NetTune $NetTune $NetAdapter } else { Invoke-NetRestore }
     Read-Host 'Press Enter to close' | Out-Null
     return
 }
