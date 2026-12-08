@@ -1479,6 +1479,142 @@ function Invoke-ManualAction([string]$Action, [string]$Name) {
     if ($script:Session) { Save-State }
 }
 
+# ------------------------------- export (logs for tuning) -------------------------------
+
+# Bundle the last few sessions + system info into one zip you can send to whoever helps you tune RECON.
+# Your Windows user name and PC name are replaced with <user> / <pc> in every file.
+function Invoke-Export([int]$Sessions = 5) {
+    $exportDir = Join-Path $PSScriptRoot 'exports'
+    $stamp = Get-Date -Format 'yyyy-MM-dd_HH-mm'
+    $work = Join-Path $env:TEMP ('recon-export-' + $stamp)
+    $zip = Join-Path $exportDir ('recon-report_{0}.zip' -f $stamp)
+    if (-not (Test-Path -LiteralPath $exportDir)) { New-Item -ItemType Directory -Path $exportDir -Force | Out-Null }
+    Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Path (Join-Path $work 'sessions') -Force | Out-Null
+
+    $user = $env:USERNAME
+    $pc = $env:COMPUTERNAME
+    $clean = {
+        param([string]$Text)
+        if ($user) { $Text = $Text -replace [regex]::Escape($user), '<user>' }
+        if ($pc) { $Text = $Text -replace [regex]::Escape($pc), '<pc>' }
+        return $Text
+    }
+
+    $r = New-Object System.Text.StringBuilder
+    function Add-Line([string]$s) { [void]$r.AppendLine($s) }
+
+    Add-Line ('R.E.C.O.N. report  {0}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm'))
+    Add-Line ''
+    Add-Line '== system =='
+    try {
+        $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+        Add-Line ('windows      {0} (build {1})' -f $os.Caption, $os.BuildNumber)
+    } catch {}
+    try { Add-Line ('cpu          ' + ((Get-CimInstance Win32_Processor -ErrorAction Stop | Select-Object -First 1).Name).Trim()) } catch {}
+    Add-Line ('ram          {0:N1} GB total, {1:N1} GB free now' -f ([GMNative]::TotalMB() / 1024.0), ([GMNative]::AvailableMB() / 1024.0))
+    try {
+        foreach ($g in (Get-CimInstance Win32_VideoController -ErrorAction Stop)) { Add-Line ('gpu          {0}  driver {1}' -f $g.Name, $g.DriverVersion) }
+    } catch {}
+    Add-Line ('power plan   ' + (Get-PlanName ([GMNative]::GetActiveScheme())))
+    try {
+        $hags = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -Name HwSchMode -ErrorAction Stop).HwSchMode
+        $hagsText = 'off'
+        if ($hags -eq 2) { $hagsText = 'on' }
+        Add-Line ('gpu sched    HAGS ' + $hagsText)
+    } catch { Add-Line 'gpu sched    HAGS default' }
+    try {
+        $gm = (Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\GameBar' -Name AutoGameModeEnabled -ErrorAction Stop).AutoGameModeEnabled
+        $gmText = 'on'
+        if ($gm -eq 0) { $gmText = 'off' }
+        Add-Line ('game mode    ' + $gmText)
+    } catch { Add-Line 'game mode    on (default)' }
+
+    Add-Line ''
+    Add-Line '== network =='
+    $nic = Get-PrimaryNic
+    if ($nic) {
+        Add-Line ('link         {0} via {1}' -f (Get-LinkText $nic), $nic.Name)
+        try {
+            $na = Get-NetAdapter -Name $nic.Name -ErrorAction Stop
+            Add-Line ('adapter      {0}  driver {1} ({2})' -f $na.InterfaceDescription, $na.DriverVersion, $na.DriverDate)
+        } catch {}
+        if ($nic.Kind -eq 'WIFI') { $wi = Get-WifiInfo; Add-Line ('wi-fi        signal {0} band {1} {2}' -f $wi.Signal, $wi.Band, $wi.Radio) }
+        try {
+            Add-Line 'adapter settings:'
+            foreach ($p in (Get-NetAdapterAdvancedProperty -Name $nic.Name -ErrorAction Stop)) {
+                Add-Line ('  {0,-34} {1,-22} ({2})' -f $p.DisplayName, $p.DisplayValue, $p.RegistryKeyword)
+            }
+        } catch {}
+        Add-Line ('tuned        ' + [string](Test-Path -LiteralPath (Get-NetBackupFile $nic.Name)))
+    } else { Add-Line 'no active connection' }
+
+    Add-Line ''
+    Add-Line '== recon setup =='
+    Add-Line ('game names   ' + ($GameNames -join ', '))
+    Add-Line ('other apps   ' + $OtherApps + '   interval ' + $Interval + ' s   respawn limit ' + $RespawnLimit)
+    Add-Line ('priority     ' + $GamePriority + '   ifeo set: ' + [string](@($GameNames | Where-Object { Test-Path -LiteralPath (Join-Path (Get-IfeoKey $_) 'PerfOptions') }).Count -gt 0))
+    $helperState = 'not installed'
+    if (Test-Path -LiteralPath $HelperFile) {
+        $helperState = 'installed (old version)'
+        try { if ((Get-Content -LiteralPath $HelperFile -Raw) -match 'RECON helper v4') { $helperState = 'installed (v4)' } } catch {}
+    }
+    Add-Line ('helper       ' + $helperState)
+    Add-Line ('network      ping {0}  spike {1} ms  hog {2} MB/s  overlay {3}  wifi scan pause {4}' -f $PingTarget, $SpikeMs, $HogMBps, $script:OverlayOn, $WifiScanPause)
+    Add-Line ('keep apps    ' + ($KeepApps -join ', '))
+    Add-Line ('freeze apps  ' + ($FreezeApps -join ', '))
+    Add-Line ('keep system  ' + (@($KeepSystemSet) -join ', '))
+
+    Add-Line ''
+    Add-Line '== what engage would do right now =='
+    try {
+        $snap = Get-Snapshot
+        $plan = Get-Plan $snap (Find-Game $snap) $null 0
+        foreach ($grp in ($plan | Group-Object Action | Sort-Object Name)) {
+            $names = ($grp.Group | Group-Object Name | Sort-Object Name | ForEach-Object { '{0} x{1}' -f $_.Name, $_.Count }) -join ', '
+            Add-Line ('{0,-7} {1}' -f $grp.Name.ToUpperInvariant(), $names)
+        }
+    } catch { Add-Line ('(scan failed: {0})' -f $_.Exception.Message) }
+
+    Add-Line ''
+    Add-Line '== console events (this run) =='
+    foreach ($e in $script:Events) { Add-Line $e }
+
+    Set-Content -LiteralPath (Join-Path $work 'report.txt') -Value (& $clean $r.ToString()) -Encoding UTF8
+
+    # last N sessions (log + csv)
+    $copied = 0
+    if (Test-Path -LiteralPath $LogDir) {
+        $logs = @(Get-ChildItem -LiteralPath $LogDir -Filter 'session_*.log' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First $Sessions)
+        foreach ($l in $logs) {
+            foreach ($f in @($l.FullName, [System.IO.Path]::ChangeExtension($l.FullName, '.csv'))) {
+                if (Test-Path -LiteralPath $f) {
+                    $txt = Get-Content -LiteralPath $f -Raw -ErrorAction SilentlyContinue
+                    if ($null -ne $txt) {
+                        Set-Content -LiteralPath (Join-Path (Join-Path $work 'sessions') ([System.IO.Path]::GetFileName($f))) -Value (& $clean $txt) -Encoding UTF8
+                    }
+                }
+            }
+            $copied++
+        }
+    }
+    $svcLog = Join-Path $FlagDir 'services.log'
+    if (Test-Path -LiteralPath $svcLog) {
+        $txt = Get-Content -LiteralPath $svcLog -Tail 200 -ErrorAction SilentlyContinue
+        Set-Content -LiteralPath (Join-Path $work 'services.log') -Value (& $clean (($txt) -join "`r`n")) -Encoding UTF8
+    }
+
+    try {
+        Compress-Archive -Path (Join-Path $work '*') -DestinationPath $zip -Force -ErrorAction Stop
+        Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+        Write-Log ('exported {0} session(s) + system report -> {1}' -f $copied, $zip) 'Green'
+        Write-Host '  your user name and PC name were replaced with <user> / <pc>.' -ForegroundColor DarkGray
+        try { Start-Process -FilePath 'explorer.exe' -ArgumentList ('/select,"{0}"' -f $zip) } catch {}
+    } catch {
+        Write-Log ("export failed: {0}  (files left in {1})" -f $_.Exception.Message, $work) 'DarkYellow'
+    }
+}
+
 # Background heartbeat, called from the console loop. Never blocks for long, so typing stays live.
 #   standby: look for MW4 every 5 s
 #   engaged: purge + telemetry every $Interval s; if MW4 vanishes, wait 15 s (CoD restarts itself) then disengage
@@ -1677,6 +1813,7 @@ function Show-Help {
         @('hogs',            'what is using your connection right now'),
         @('kill <name>',     'kill an app now (freeze <name> while engaged)'),
         @('log',             'last 25 events'),
+        @('export [n]',      'zip the last n sessions (default 5) + system info to send for tuning'),
         @('find',            'show windowed apps - to find MW4''s process name'),
         @('restore',         'recover after a crash / killed window'),
         @('tray',            'add the RECON tray icon + start with Windows'),
@@ -1814,6 +1951,11 @@ function Invoke-ReconCommand([string]$Line) {
             if ($script:Net) { Write-Host ('  traffic now: {0:N2} MB/s down, {1:N2} MB/s up' -f [double]$script:Net.down, [double]$script:Net.up) -ForegroundColor Cyan }
             Write-Host ('  most connections: ' + (Get-NetHogs)) -ForegroundColor Gray
             Write-Host '  (connection count, not exact bandwidth - Windows only gives per-app bandwidth to admin tools)' -ForegroundColor DarkGray
+        }
+        'export' {
+            $n = 5
+            if ($arg -match '^\d+$') { $n = [int]$arg }
+            Invoke-Export $n
         }
         'kill'      { Invoke-ManualAction 'Kill' $arg }
         'freeze'    { Invoke-ManualAction 'Freeze' $arg }

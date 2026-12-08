@@ -1,0 +1,6 @@
+# runtime data - personal, do not publish
+state/
+logs/
+exports/
+# shortcut created by the "tray" command (points at your local path)
+RECON.lnk

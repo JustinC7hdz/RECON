@@ -75,6 +75,7 @@ That's it. Leave RECON running (or let the tray start it at login) and launch yo
 | `hogs` | What's using your connection right now |
 | `kill <name>` / `freeze <name>` | Kills an app now / freezes it until you disengage |
 | `log` | Last 25 events |
+| `export [n]` | Zips the last *n* sessions (default 5) plus a system/network report into `exports\`, ready to send to someone helping you tune it. Your user name and PC name are replaced with `<user>` / `<pc>` |
 | `find` | Lists windowed apps, to find your game's process name |
 | `restore` | Recovers after a crash or a killed window |
 | `tray` | Tray icon + start with Windows |
